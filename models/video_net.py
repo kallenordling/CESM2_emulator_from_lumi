@@ -704,8 +704,13 @@ class UNetModel3D(nn.Module):
             year_cond=False,
             cond_map=True,
             cond_channels=0,
+            component_classes=0,
     ):
         super().__init__()
+        # train-components: number of additive forcing components the model can
+        # be asked for (data/component_targets.py COMPONENTS). 0 = off, the
+        # model predicts the absolute field and has no component embedding.
+        self.component_classes = int(component_classes or 0)
 
         self.use_temp_attn = use_temp_attn
         self.year_cond = year_cond
@@ -869,6 +874,10 @@ class UNetModel3D(nn.Module):
             self.class_emb = nn.Embedding(366, time_dim)
         if year_cond:
             self.year_emb = nn.Embedding(252, time_dim)
+        # Component label, added to the noise-level embedding like day/year
+        # above, so every resblock's FiLM sees which component is asked for.
+        self.component_emb = (nn.Embedding(self.component_classes, time_dim)
+                              if self.component_classes > 0 else None)
 
         # Create lists to hold up and down blocks of U-Net
         self.downs = nn.ModuleList([])
@@ -981,6 +990,7 @@ class UNetModel3D(nn.Module):
             lowres_cond=None,
             focus_present_mask=None,
             prob_focus_present=0,
+            component=None,
     ):
         """
         Apply the model to an input batch.
@@ -1063,6 +1073,19 @@ class UNetModel3D(nn.Module):
             t += self.class_emb(days)
         if self.year_cond:
             t += self.year_emb(years)
+        if self.component_emb is not None:
+            # Refuse a silent default: a component model called without a label
+            # would predict an arbitrary mixture of components.
+            if component is None:
+                raise ValueError("component model called without component=")
+            if not torch.is_tensor(component):
+                component = torch.tensor([int(component)], device=t.device)
+            component = component.to(device=t.device, dtype=torch.long)
+            if component.numel() == 1 and t.shape[0] > 1:
+                component = component.expand(t.shape[0])
+            t = t + self.component_emb(component)
+        elif component is not None:
+            raise ValueError("component= passed to a model built without component_classes")
 
         # Store skip connections
         h = []

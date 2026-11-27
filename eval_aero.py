@@ -399,9 +399,18 @@ def find_latest_checkpoint(runs_dir: str) -> str:
 def load_model(ckpt_path: str, config_path: str, device: torch.device):
     """Load UNet model from checkpoint and restore its cond anchors."""
     cfg = L.resolve_cfg(OmegaConf.load(config_path))
-    model: UNetModel3D = instantiate(cfg.model)
-
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # train-components: the checkpoint says whether the model predicts additive
+    # forcing components (and how to invert them); the model is built to match,
+    # whatever the model config's component_classes says.
+    global COMPONENTS_REC
+    COMPONENTS_REC = ckpt.get("COMPONENTS")
+    n_cls = len(COMPONENTS_REC["components"]) if COMPONENTS_REC else 0
+    model: UNetModel3D = instantiate(cfg.model, component_classes=n_cls)
+    if COMPONENTS_REC:
+        print(f"[COMPONENTS] component model: {COMPONENTS_REC['components']}  "
+              f"scale={COMPONENTS_REC['scale']}  dir={COMPONENTS_REC['dir']}")
+
     print(f"[MODEL] Checkpoint keys: {list(ckpt.keys())}")
     print(f"[MODEL] Global step: {ckpt.get('Global Step', 'n/a')}")
 
@@ -561,8 +570,12 @@ def generate_timeseries(
     autocast_dtype: torch.dtype | None = None,
     out_channels: int = 1,
     target_channel: int | None = 0,
+    component: int | None = None,
 ) -> np.ndarray:
     """Diffusion sampling for every year in cond_tensor.
+
+    component: train-components label (data/component_targets.COMPONENTS
+        index); None for an ordinary model. Not combinable with CFG.
 
     Args:
         cond_tensor: (n_cond, T, H, W) normalised conditioning on CPU
@@ -586,6 +599,9 @@ def generate_timeseries(
     """
     use_cfg = (force_cfg or (guidance_co2 != 1.0) or (guidance_sul != 1.0)
                or (guidance_bc != 1.0))
+    if use_cfg and component is not None:
+        raise SystemExit("component models are sampled without CFG: leave the "
+                         "guidance scales at 1.0 and drop --force-cfg")
 
     if seed is not None:
         torch.manual_seed(seed)
@@ -658,7 +674,8 @@ def generate_timeseries(
                     for p_only, w in zip(preds[:-1], cfg_weights):
                         pred = pred + w * (p_only - pred_null)
                 else:
-                    pred = model(gen, t, cond_map=cond_b)
+                    pred = (model(gen, t, cond_map=cond_b) if component is None
+                            else model(gen, t, cond_map=cond_b, component=component))
                 # Scheduler step expects fp32; autocast may return bf16, so
                 # cast pred back to gen's dtype before the update.
                 gen  = scheduler.step(pred.to(gen.dtype), timestep=t_idx, sample=gen).prev_sample
@@ -671,6 +688,78 @@ def generate_timeseries(
             results.append(gen[:, target_channel].squeeze(1).cpu().float())   # (B, H, W)
 
     return torch.cat(results, dim=0).numpy()   # (T, H, W) or (T, C, H, W)
+
+
+COMPONENTS_REC = None   # set by load_model from the checkpoint's COMPONENTS entry
+
+
+def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args,
+                         autocast_dt, out_channels, target_channel):
+    """train-components: returns member(m) -> normalised field, like generate_timeseries.
+
+    SF experiments (ghg/aaer/bmb/ee) ARE one component: member = C + s * f_X,
+    sampled under the experiment's own cond. Every other experiment is the sum
+        C + s * (mean_K f_ghg + mean_K f_aer + mean_K f_bmb + mean_K f_ee + f_int)
+    with each SF component under its own cond (data/build_component_cond.py),
+    averaged over --component-samples draws so that only f_int (one draw per
+    member) carries the weather -- summing five single draws would carry five
+    weathers. The component means are saved as components_<exp>.npz.
+    """
+    from data.component_targets import COMPONENTS, SF_COMPONENTS
+    from data.build_component_cond import comp_path
+    rec = COMPONENTS_REC
+    with xr.open_dataset(os.path.join(rec["dir"], "baseline.nc")) as b:
+        C = np.stack([b[v].values for v in rec["target_vars"]]).astype(np.float32)
+    scale = np.asarray(rec["scale"], dtype=np.float32)
+    shape_c = (1, -1, 1, 1)                      # (T, C, H, W) channel axis 1
+
+    def sample(cond, comp, seed):
+        return generate_timeseries(
+            model, scheduler, cond, device, dtype, args.sample_steps, args.batch_size,
+            seed=seed, autocast_dtype=autocast_dt, out_channels=out_channels,
+            target_channel=None, component=COMPONENTS.index(comp))   # (T, C, H, W)
+
+    def finish(total):
+        x = total * scale.reshape(shape_c) + C[None]
+        return x if target_channel is None else x[:, target_channel]
+
+    name = exp["name"]
+    if name in SF_COMPONENTS:
+        print(f"  [COMPONENTS] {name}: single component under its own cond")
+        return lambda m: finish(sample(cond_tensor, name, seed=m))
+
+    cdir = args.component_cond_dir
+    for comp in COMPONENTS:      # fail before any sampling, not after four components
+        f = comp_path(exp["cond_file"], comp, cdir)
+        if not os.path.exists(f):
+            raise FileNotFoundError(f)
+    means = {}
+    for k, comp in enumerate(SF_COMPONENTS):
+        f = comp_path(exp["cond_file"], comp, cdir)
+        ct, cyears, _, _ = build_cond_tensor(f, COND_VARS, exp["time_dim"],
+                                             COND_SMOOTH_SIGMA, COND_SMOOTH_METHOD)
+        if ct.shape != cond_tensor.shape:
+            raise SystemExit(f"{f}: shape {tuple(ct.shape)} != scenario cond "
+                             f"{tuple(cond_tensor.shape)}")
+        acc = None
+        for j in range(args.component_samples):
+            print(f"  [COMPONENTS] {name}: {comp} sample {j + 1}/{args.component_samples}")
+            g = sample(ct, comp, seed=1_000_003 * (k + 1) + j)
+            acc = g if acc is None else acc + g
+        means[comp] = acc / args.component_samples
+    fint = comp_path(exp["cond_file"], "int", cdir)
+    ct_int, _, _, _ = build_cond_tensor(fint, COND_VARS, exp["time_dim"],
+                                        COND_SMOOTH_SIGMA, COND_SMOOTH_METHOD)
+    if not torch.equal(ct_int, cond_tensor):
+        raise SystemExit(f"{fint} differs from the scenario cond {exp['cond_file']}")
+    forced = sum(means.values())
+    os.makedirs(args.output_dir, exist_ok=True)
+    np.savez(os.path.join(args.output_dir, f"components_{name}.npz"),
+             years=cyears, target_vars=np.array(rec["target_vars"]),
+             note="normalised-space contribution s*mean_K(f_c); TREFHT x21 = degC, "
+                  "PRECT is in standardised log1p units",
+             **{c: v * scale.reshape(shape_c) for c, v in means.items()})
+    return lambda m: finish(forced + sample(cond_tensor, "int", seed=m))
 
 
 def load_cesm2_annual_single(data_dir: str, realization: str, time_dim: str,
@@ -2151,6 +2240,14 @@ def main():
                         help="Always use the 3-pass CFG decomposition even when both "
                              "guidance scales are 1.0.  Useful to isolate the bias from "
                              "the additive decomposition vs the guidance scale values.")
+    parser.add_argument("--component-samples", type=int, default=10,
+                        help="train-components models only: samples averaged per "
+                             "SF component (ghg/aaer/bmb/ee) to get its forced "
+                             "response; each member then adds one int sample.")
+    parser.add_argument("--component-cond-dir", default=None,
+                        help="train-components models only: folder with the "
+                             "*_comp-<c>_bbv.nc cond files (data/build_component_cond.py); "
+                             "default = the folder of each experiment's cond_file.")
     parser.add_argument("--members", type=int, default=N_ENSEMBLE,
                         help="Number of diffusion ensemble members to generate per "
                              "experiment (default: %(default)s).  More members give "
@@ -2467,9 +2564,19 @@ def main():
               f"batch={args.batch_size}, steps={args.sample_steps}) …")
         members = []
         members_pr = []
+        comp_gen = None
+        if COMPONENTS_REC:
+            try:
+                comp_gen = _component_generator(
+                    exp, cond_tensor, model, scheduler, device, dtype, args, autocast_dt,
+                    OUT_CHANNELS, None if EVAL_PRECIP else TARGET_CHANNEL)
+            except (FileNotFoundError, ValueError) as e:
+                print(f"  SKIP (no component cond files; run "
+                      f"data/build_component_cond.py): {e}")
+                continue
         for m in my_members:
             print(f"    member {m + 1}/{args.members} …")
-            gen_norm = generate_timeseries(
+            gen_norm = comp_gen(m) if comp_gen is not None else generate_timeseries(
                 model, scheduler, cond_tensor,
                 device, dtype, args.sample_steps, args.batch_size, seed=m,
                 guidance_co2=args.guidance_co2, guidance_sul=args.guidance_sul,

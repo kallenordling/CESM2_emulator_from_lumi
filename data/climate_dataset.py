@@ -326,8 +326,28 @@ class ClimateDataset(Dataset):
         # Shape must be (1, n_vars, 1, H, W).  If None, baseline is computed
         # from the loaded data (requires data to cover 1850-1900).
         external_climatology: Optional[torch.Tensor] = None,
+        # ── train-components: learn ONE additive forcing component ───────────
+        # component: ghg | aaer | bmb | ee | int (data/component_targets.py);
+        # None = the absolute field, as on every other branch.
+        # component_dir: baseline.nc + mean_<comp>.nc from
+        # data/build_component_targets.py. year_cap: drop years after it
+        # (ssp370 has an int target only to 2050, where the SF runs end).
+        component: Optional[str] = None,
+        component_dir: Optional[str] = None,
+        year_cap: Optional[int] = None,
     ):
         self.seq_len = seq_len
+        from data import component_targets as _ct
+        self.component = None if component in (None, "", "null") else str(component)
+        self.component_id = None if self.component is None else _ct.component_id(self.component)
+        self.year_cap = None if year_cap in (None, "", "null") else int(year_cap)
+        self._component = None
+        if self.component is not None:
+            cdir = _ct.resolve_dir(component_dir)
+            if cdir is None:
+                raise ValueError(f"component={self.component!r} needs component_dir")
+            tv = OmegaConf.to_object(target_vars) if not isinstance(target_vars, list) else target_vars
+            self._component = _ct.load_component_dir(cdir, tv)
         self.realizations = realizations
         # data_dir may be a single tree (one mfdataset holding ALL target vars,
         # legacy) or a LIST of one tree per target var (e.g. TREFHT and PRECT
@@ -410,6 +430,8 @@ class ClimateDataset(Dataset):
         only need the conditioning data.
         """
         selected_years = self._select_years()
+        if getattr(self, "year_cap", None) is not None:
+            selected_years = {y for y in selected_years if y <= self.year_cap}
 
         # ── Target climate data (skipped in cond_only mode) ──────────────────
         if not self.cond_only:
@@ -499,6 +521,14 @@ class ClimateDataset(Dataset):
                     print(f"[DATASET] Could not compute climatology: {exc}")
                     print("[DATASET] Anomaly loss will fall back to per-batch mean.")
                     self.climatology = None
+
+            # ── train-components: absolute field -> this scenario's component ─
+            # After the climatology above (which nothing reads in mse_only).
+            if self._component is not None:
+                from data.component_targets import to_component_target
+                self.tensor_data = to_component_target(
+                    self.tensor_data, self._time_values, self.component,
+                    self._component).contiguous()
 
         # ── Conditioning data (always loaded) ────────────────────────────────
         if getattr(self, "dataset_cond", None) is not None:

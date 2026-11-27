@@ -114,6 +114,7 @@ def main(cfg: DictConfig) -> None:
         cond_vars=OmegaConf.to_container(data_cfg.cond_vars, resolve=True),
         cond_smooth_sigma=data_cfg.get("cond_smooth_sigma", None),
         cond_smooth_method=data_cfg.get("cond_smooth_method", "gaussian"),
+        component_dir=data_cfg.get("component_dir", None),   # train-components
         num_workers=4,
         pin_memory=True,
         persistent_workers=True,
@@ -133,6 +134,7 @@ def main(cfg: DictConfig) -> None:
             cond_vars=OmegaConf.to_container(data_cfg.cond_vars, resolve=True),
         cond_smooth_sigma=data_cfg.get("cond_smooth_sigma", None),
         cond_smooth_method=data_cfg.get("cond_smooth_method", "gaussian"),
+            component_dir=data_cfg.get("component_dir", None),   # train-components
             num_workers=2,
             pin_memory=True,
             persistent_workers=True,

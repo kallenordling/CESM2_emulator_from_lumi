@@ -149,6 +149,7 @@ class UNetTrainer:
         # 11. accelerator.prepare                        → wraps model + optimizer
         self._init_dataloader_mode(train_set)
         self._init_loss_schedule_and_flags()
+        self._init_components()
 
         self.scheduler.set_timesteps(self.sample_steps)
         self.ema_model = EMA(
@@ -259,6 +260,60 @@ class UNetTrainer:
             _tvw = [float(w) for w in _tvw]
         self._target_var_weights = _tvw
         self._target_weight_tensor = None   # lazily built (1, C, 1, 1, 1)
+
+    def _init_components(self) -> None:
+        """train-components: per-scenario component label + checkpoint record.
+
+        Every dataset of a component run carries `component_id`; a model with
+        component_classes > 0 and a dataset without one (or the reverse) is a
+        config error, refused here rather than trained as a silent mixture.
+        """
+        dsets = getattr(self.train_set, "datasets", [self.train_set])
+        ids = [getattr(d, "component_id", None) for d in dsets]
+        n_cls = int(getattr(self.accelerator.unwrap_model(self.model),
+                            "component_classes", 0) or 0)
+        self._components_state = None
+        self._component_lut = {}
+        if all(i is None for i in ids):
+            if n_cls:
+                raise ValueError("model.component_classes > 0 but no training "
+                                 "scenario sets `component` in the data config")
+            return
+        if any(i is None for i in ids):
+            names = getattr(self.train_set, "scenario_names", [])
+            raise ValueError("component run: every scenario needs `component`; "
+                             f"missing for {[n for n, i in zip(names, ids) if i is None]}")
+        from data.component_targets import COMPONENTS, ckpt_record
+        if n_cls != len(COMPONENTS):
+            raise ValueError(f"component run needs model.component_classes="
+                             f"{len(COMPONENTS)}, got {n_cls}")
+        drops = {k: float(getattr(self, k, 0) or 0) for k in
+                 ("cfg_drop_prob", "cfg_co2_drop_prob", "cfg_sul_drop_prob", "cfg_bc_drop_prob")}
+        if any(v > 0 for v in drops.values()):
+            # Dropping a channel of an int sample would pair a GHG-like cond with
+            # the interaction target -- teaching the model to mix components.
+            raise ValueError(f"component run needs all CFG drop probs 0, got {drops}")
+        comp0 = dsets[0]._component
+        self._components_state = ckpt_record(comp0, dsets[0].vars)
+        if self.accelerator.is_main_process:
+            names = getattr(self.train_set, "scenario_names", [])
+            print("[COMPONENTS] " + ", ".join(
+                f"{n}->{COMPONENTS[i]}" for n, i in zip(names, ids))
+                + f"  scale={self._components_state['scale']}  dir={comp0['path']}")
+
+    def _component_ids(self, multi_ds, scenario_ids):
+        """[B] component labels for a batch, or None on a non-component run."""
+        if self._components_state is None:
+            return None
+        if scenario_ids is None:
+            raise ValueError("component run: batch carries no scenario_ids")
+        key = id(multi_ds)
+        lut = self._component_lut.get(key)
+        if lut is None:
+            lut = torch.tensor([d.component_id for d in multi_ds.datasets],
+                               device=self.device, dtype=torch.long)
+            self._component_lut[key] = lut
+        return lut[scenario_ids.to(self.device, torch.long)]
 
     def _init_climatology_buffer(self) -> None:
         """Move the dataset-side 1850-1900 climatology mean to `self.device`.
@@ -450,7 +505,10 @@ class UNetTrainer:
         noisy_samples = self.scheduler.add_noise(clean_samples, noise, timesteps)
         ema_model = self.ema_model.ema_model
 
-        model_output = ema_model(noisy_samples, timesteps, cond_map=cond_map)
+        comp = self._component_ids(getattr(self.val_loader, "dataset", None), scenario_ids)
+        model_output = (ema_model(noisy_samples, timesteps, cond_map=cond_map)
+                        if comp is None else
+                        ema_model(noisy_samples, timesteps, cond_map=cond_map, component=comp))
 
         if self.scheduler.config.prediction_type == "v_prediction":
             target = self.scheduler.get_velocity(clean_samples, noise, timesteps)
@@ -708,7 +766,11 @@ class UNetTrainer:
                 )
             del clean_samples, noise
 
-            model_output = self.model(noisy_samples, timesteps, cond_map=cond_map_input)
+            comp = self._component_ids(self.train_set, scenario_ids)
+            model_output = (self.model(noisy_samples, timesteps, cond_map=cond_map_input)
+                            if comp is None else
+                            self.model(noisy_samples, timesteps, cond_map=cond_map_input,
+                                       component=comp))
 
             # ── Per-target-channel weights, built once the device is known ────
             if self._target_var_weights is not None and self._target_weight_tensor is None:
@@ -795,6 +857,9 @@ class UNetTrainer:
             # exactly how the first normalize_last evals normalised SUL ~6x
             # off in silence.
             "COND_PROCESSED_NORM": _cd_processed_state(),
+            # train-components: how to turn component outputs back into the
+            # field (baseline dir, per-var scale, label order). None elsewhere.
+            "COMPONENTS": getattr(self, "_components_state", None),
         }
         for ckpt_key, attr, _ in self._PERSISTED_FIELDS:
             sd[ckpt_key] = getattr(self, attr)

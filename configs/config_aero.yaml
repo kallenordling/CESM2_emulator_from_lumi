@@ -19,6 +19,7 @@ model:
     in_channels: 2        # was 1 — (TREFHT, PRECT) joint-denoised target
     out_channels: 2       # was 1
     cond_channels: 4      # train-openburning: (CO2, SUL, BC, VOLC)
+    component_classes: 0  # train-components: 5 (ghg, aaer, bmb, ee, int) via run_components.sh; eval builds it from the checkpoint
     dim_mults: [1, 2, 3, 4]
     resnet_groups: 8
     attn_dim_head: 32

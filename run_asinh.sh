@@ -228,6 +228,11 @@ srun --ntasks="${SLURM_NNODES}" --ntasks-per-node=1 bash -c "
     for s in hist ssp370 aaer ghg bmb xaer ee; do
         cp ${SRC_DATA_ROOT}/emissions_\${s}_only_timefixed_bc_co2fix_bbv.nc ${LOCAL_DATA_ROOT}/
     done
+    # train-components: baseline + SF ensemble means behind the component
+    # targets (data/build_component_targets.py). Hidden by the bind otherwise.
+    if [ -d ${SRC_DATA_ROOT}/component_targets ]; then
+        cp -r ${SRC_DATA_ROOT}/component_targets ${LOCAL_DATA_ROOT}/
+    fi
     echo \"[stage] node \$(hostname): done in \$((\$(date +%s)-t0))s, size=\$(du -sh ${LOCAL_DATA_ROOT} | awk '{print \$1}')\"
 "
 
