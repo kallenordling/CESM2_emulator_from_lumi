@@ -71,12 +71,18 @@ def _const(ds, var, n):
     return np.broadcast_to(a, (n,) + a.shape)
 
 
+def _open(path):
+    """Cond files name the time axis 'year' or 'time' (the RAMIP anthro file); use 'year'."""
+    ds = xr.open_dataset(path)
+    return ds.rename({"time": "year"}) if "time" in ds.dims and "year" not in ds.dims else ds
+
+
 def build(scen, a):
-    S = xr.open_dataset(os.path.join(a.bbv_dir, STEM[scen] + "_bbv.nc"))
-    SA = xr.open_dataset(os.path.join(a.anthro_dir, STEM[scen] + ".nc"))
-    PA = xr.open_dataset(os.path.join(a.anthro_dir, PI_ANTHRO))
-    PB = xr.open_dataset(os.path.join(a.bb_dir, PI_BB))
-    VM = xr.open_dataset(os.path.join(a.bbv_dir, VOLC_MEAN_FROM))
+    S = _open(os.path.join(a.bbv_dir, STEM[scen] + "_bbv.nc"))
+    SA = _open(os.path.join(a.anthro_dir, STEM[scen] + ".nc"))
+    PA = _open(os.path.join(a.anthro_dir, PI_ANTHRO))
+    PB = _open(os.path.join(a.bb_dir, PI_BB))
+    VM = _open(os.path.join(a.bbv_dir, VOLC_MEAN_FROM))
     yrs = S["year"].values
     if not np.array_equal(SA["year"].values, yrs):
         raise SystemExit(f"{scen}: anthro and _bbv files have different years")
@@ -118,7 +124,7 @@ def verify(scen, out, yrs, a):
     print(f"[VERIFY] {scen} {lo}-{hi} vs the SF training cond files")
     ok = True
     for comp in ("ghg", "aaer", "bmb", "ee"):
-        ref = xr.open_dataset(os.path.join(a.bbv_dir, f"emissions_{comp}_only_timefixed_bc_co2fix_bbv.nc"))
+        ref = _open(os.path.join(a.bbv_dir, f"emissions_{comp}_only_timefixed_bc_co2fix_bbv.nc"))
         r = ref.sel(year=yrs[keep])
         for ch in CHANNELS:
             x = out[comp][ch].values[keep]
