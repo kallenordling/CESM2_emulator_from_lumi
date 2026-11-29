@@ -694,7 +694,8 @@ COMPONENTS_REC = None   # set by load_model from the checkpoint's COMPONENTS ent
 
 
 def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args,
-                         autocast_dt, out_channels, target_channel):
+                         autocast_dt, out_channels, target_channel,
+                         cond_smooth_sigma, cond_smooth_method):
     """train-components: returns member(m) -> normalised field, like generate_timeseries.
 
     SF experiments (ghg/aaer/bmb/ee) ARE one component: member = C + s * f_X,
@@ -737,7 +738,7 @@ def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args
     for k, comp in enumerate(SF_COMPONENTS):
         f = comp_path(exp["cond_file"], comp, cdir)
         ct, cyears, _, _ = build_cond_tensor(f, COND_VARS, exp["time_dim"],
-                                             COND_SMOOTH_SIGMA, COND_SMOOTH_METHOD)
+                                             cond_smooth_sigma, cond_smooth_method)
         if ct.shape != cond_tensor.shape:
             raise SystemExit(f"{f}: shape {tuple(ct.shape)} != scenario cond "
                              f"{tuple(cond_tensor.shape)}")
@@ -749,7 +750,7 @@ def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args
         means[comp] = acc / args.component_samples
     fint = comp_path(exp["cond_file"], "int", cdir)
     ct_int, _, _, _ = build_cond_tensor(fint, COND_VARS, exp["time_dim"],
-                                        COND_SMOOTH_SIGMA, COND_SMOOTH_METHOD)
+                                        cond_smooth_sigma, cond_smooth_method)
     if not torch.equal(ct_int, cond_tensor):
         raise SystemExit(f"{fint} differs from the scenario cond {exp['cond_file']}")
     forced = sum(means.values())
@@ -2240,10 +2241,20 @@ def main():
                         help="Always use the 3-pass CFG decomposition even when both "
                              "guidance scales are 1.0.  Useful to isolate the bias from "
                              "the additive decomposition vs the guidance scale values.")
-    parser.add_argument("--component-samples", type=int, default=10,
+    parser.add_argument("--component-samples", type=int,
+                        default=int(os.environ.get("COMPONENT_SAMPLES", 10)),
                         help="train-components models only: samples averaged per "
                              "SF component (ghg/aaer/bmb/ee) to get its forced "
-                             "response; each member then adds one int sample.")
+                             "response; each member then adds one int sample. "
+                             "Env default COMPONENT_SAMPLES (run_eval_aero.sh has no "
+                             "passthrough for new flags).")
+    parser.add_argument("--component-full", action="store_true",
+                        default=os.environ.get("COMPONENT_FULL_EVAL", "0") == "1",
+                        help="train-components models only: also evaluate the composite "
+                             "experiments (hist, SSPs, RAMIP, xAER). Each costs "
+                             "4*K + members sampling passes instead of members, so the "
+                             "routine watcher evals (4 h limit) skip them. Env default "
+                             "COMPONENT_FULL_EVAL=1.")
     parser.add_argument("--component-cond-dir", default=None,
                         help="train-components models only: folder with the "
                              "*_comp-<c>_bbv.nc cond files (data/build_component_cond.py); "
@@ -2566,10 +2577,17 @@ def main():
         members_pr = []
         comp_gen = None
         if COMPONENTS_REC:
+            from data.component_targets import SF_COMPONENTS as _SF
+            if name not in _SF and not args.component_full:
+                print(f"  SKIP (composite experiment of a component model: "
+                      f"{4 * args.component_samples + args.members} sampling passes; "
+                      f"run with COMPONENT_FULL_EVAL=1 / --component-full)")
+                continue
             try:
                 comp_gen = _component_generator(
                     exp, cond_tensor, model, scheduler, device, dtype, args, autocast_dt,
-                    OUT_CHANNELS, None if EVAL_PRECIP else TARGET_CHANNEL)
+                    OUT_CHANNELS, None if EVAL_PRECIP else TARGET_CHANNEL,
+                    COND_SMOOTH_SIGMA, COND_SMOOTH_METHOD)
             except (FileNotFoundError, ValueError) as e:
                 print(f"  SKIP (no component cond files; run "
                       f"data/build_component_cond.py): {e}")
