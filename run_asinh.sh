@@ -233,6 +233,14 @@ srun --ntasks="${SLURM_NNODES}" --ntasks-per-node=1 bash -c "
     if [ -d ${SRC_DATA_ROOT}/component_targets ]; then
         cp -r ${SRC_DATA_ROOT}/component_targets ${LOCAL_DATA_ROOT}/
     fi
+    # ssp370-to-2100 arm (data/extend_component_means.py): extended SF means +
+    # the GHG cond extended to 2100 for the synthetic GHG years.
+    if [ -d ${SRC_DATA_ROOT}/component_targets_2100 ]; then
+        cp -r ${SRC_DATA_ROOT}/component_targets_2100 ${LOCAL_DATA_ROOT}/
+    fi
+    if [ -f ${SRC_DATA_ROOT}/emissions_ghg_only_timefixed_bc_co2fix_to2100_bbv.nc ]; then
+        cp ${SRC_DATA_ROOT}/emissions_ghg_only_timefixed_bc_co2fix_to2100_bbv.nc ${LOCAL_DATA_ROOT}/
+    fi
     echo \"[stage] node \$(hostname): done in \$((\$(date +%s)-t0))s, size=\$(du -sh ${LOCAL_DATA_ROOT} | awk '{print \$1}')\"
 "
 

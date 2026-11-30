@@ -335,12 +335,22 @@ class ClimateDataset(Dataset):
         component: Optional[str] = None,
         component_dir: Optional[str] = None,
         year_cap: Optional[int] = None,
+        # synthetic_to: SF component only. Append the selected years after the
+        # member's last year up to synthetic_to, built from the EXTENDED
+        # ensemble mean in component_dir (data/extend_component_means.py) plus
+        # this member's own weather from a donor year (see _append_synthetic).
+        # The cond_file must cover those years.
+        synthetic_to: Optional[int] = None,
     ):
         self.seq_len = seq_len
         from data import component_targets as _ct
         self.component = None if component in (None, "", "null") else str(component)
         self.component_id = None if self.component is None else _ct.component_id(self.component)
         self.year_cap = None if year_cap in (None, "", "null") else int(year_cap)
+        self.synthetic_to = None if synthetic_to in (None, "", "null") else int(synthetic_to)
+        if self.synthetic_to is not None and self.component not in _ct.SF_COMPONENTS:
+            raise ValueError(f"synthetic_to needs an SF component ({_ct.SF_COMPONENTS}), "
+                             f"got component={self.component!r}")
         self._component = None
         if self.component is not None:
             cdir = _ct.resolve_dir(component_dir)
@@ -529,6 +539,8 @@ class ClimateDataset(Dataset):
                 self.tensor_data = to_component_target(
                     self.tensor_data, self._time_values, self.component,
                     self._component).contiguous()
+                if self.synthetic_to is not None:
+                    self._append_synthetic(selected_years)
 
         # ── Conditioning data (always loaded) ────────────────────────────────
         if getattr(self, "dataset_cond", None) is not None:
@@ -558,11 +570,20 @@ class ClimateDataset(Dataset):
             year_ints = [int(str(v)[:4]) for v in coord_vals]
             mask = [y in selected_years for y in year_ints]
             raw_cond = raw_cond.isel({self.time_dim: mask})
+            self._cond_years = np.array([y for y, k in zip(year_ints, mask) if k])
         else:
             # Integer year coordinate — intersect with what's in the file
             available = set(int(v) for v in coord_vals)
             valid = sorted(selected_years & available)
             raw_cond = raw_cond.sel({self.time_dim: valid})
+            self._cond_years = np.array(valid)
+        if (getattr(self, "synthetic_to", None) is not None and not self.cond_only
+                and not np.array_equal(self._cond_years, self._time_values)):
+            raise ValueError(
+                f"synthetic_to={self.synthetic_to}: target years "
+                f"{self._time_values.min()}-{self._time_values.max()} ({len(self._time_values)}) "
+                f"!= cond years {self._cond_years.min()}-{self._cond_years.max()} "
+                f"({len(self._cond_years)}); the cond_file must cover the synthetic years")
 
         # Materialise into a float32 tensor and immediately close the dataset
         self.tensor_data_cond = self.convert_xarray_to_tensor(raw_cond).contiguous()
@@ -604,7 +625,11 @@ class ClimateDataset(Dataset):
         The plots show the tensor the model actually receives: smoothed, then
         min/max normalised.
         """
-        all_years = self.dataset_cond[self.time_dim].values
+        # The years actually IN tensor_data_cond (training loads a subsample of
+        # the file's years, so indexing by the file's axis ran out of bounds).
+        all_years = getattr(self, "_cond_years", None)
+        if all_years is None:
+            all_years = self.dataset_cond[self.time_dim].values
         candidate_years = [all_years[0], 2015, 2050, all_years[-1]]
         years_to_show   = [y for y in candidate_years if y in all_years]
         year_indices    = [int(np.where(all_years == y)[0][0]) for y in years_to_show]
@@ -782,7 +807,41 @@ class ClimateDataset(Dataset):
     def __len__(self):
         if self.cond_only:
             return len(self.dataset_cond[self.time_dim]) - self.seq_len + 1
+        if getattr(self, "tensor_data", None) is not None:
+            # == the xarray axis, except when _append_synthetic added years
+            return self.tensor_data.shape[1] - self.seq_len + 1
         return len(self.xr_data[self.time_dim]) - self.seq_len + 1
+
+    def _append_synthetic(self, selected_years):
+        """Extend an SF component past the member's last year (synthetic_to).
+
+        For each selected year y in (last, synthetic_to], with a donor year d
+        taken cyclically from this member's loaded years within 50 years of
+        its end:
+            target(y) = target(d) + (M_hat(y) - M(d)) / s
+                      = (M_hat(y) - C + [x(d) - M(d)]) / s
+        i.e. the extended ensemble mean plus this member's weather anomaly of
+        year d, in the same scaled space as the real years.
+        """
+        from data.component_targets import _rows
+        yrs = np.asarray(self._time_values).astype(int)
+        last = int(yrs.max())
+        new = sorted(y for y in selected_years if last < y <= self.synthetic_to)
+        if not new:
+            return
+        my, M = self._component["means"][self.component]
+        donors = np.where(yrs > last - 50)[0]
+        d_idx = donors[np.arange(len(new)) % len(donors)]
+        rows_new = _rows(my, np.array(new), f"synthetic {self.component} (extended mean)")
+        rows_don = _rows(my, yrs[d_idx], f"synthetic {self.component} (donor years)")
+        s = self._component["scale"].view(-1, 1, 1, 1)
+        add = self.tensor_data[:, torch.from_numpy(d_idx)] + (M[:, rows_new] - M[:, rows_don]) / s
+        self.tensor_data = torch.cat([self.tensor_data, add], dim=1).contiguous()
+        self._time_values = np.concatenate([yrs, np.array(new, dtype=yrs.dtype)])
+        if not getattr(self, "_synthetic_logged", False):
+            print(f"[SYNTHETIC] {self.component}: +{len(new)} years {new[0]}-{new[-1]} "
+                  f"(extended mean + member weather from {yrs[donors[0]]}-{last})")
+            self._synthetic_logged = True
 
     def __getitem__(self, idx: int):
         """Defines how to get a specific index from the dataset"""
