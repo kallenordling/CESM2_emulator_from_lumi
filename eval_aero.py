@@ -240,7 +240,7 @@ EXPERIMENTS = [
         time_dim     = "time",
         map_years    = [1900, 2000, 2050],
         gen_cost     = 201,
-        color        = "#a0522d",
+        color        = "#bcbd22",
     ),
     dict(
         name         = "ee",
@@ -260,7 +260,7 @@ EXPERIMENTS = [
         time_dim     = "time",
         map_years    = [1950, 2000, 2050],
         gen_cost     = 131,                  # 1920-2050
-        color        = "#17becf",
+        color        = "#e377c2",
     ),
 ]
 
@@ -725,9 +725,24 @@ def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args
         return x if target_channel is None else x[:, target_channel]
 
     name = exp["name"]
+    parts = _component_parts_dir(args.output_dir)
+
+    def keep(comp, m, piece):
+        """Save one member's stochastic piece (s * f, normalised) for the
+        decomposition rank 0 writes after reassembly (write_component_decomposition).
+        Written before the member-shard part file, so rank 0 -- which waits for
+        those -- always finds every member's piece on disk."""
+        _atomic_savez(os.path.join(parts, f"{name}_{comp}_m{m:03d}.npz"),
+                      piece=(piece * scale.reshape(shape_c)).astype(np.float32))
+
     if name in SF_COMPONENTS:
         print(f"  [COMPONENTS] {name}: single component under its own cond")
-        return lambda m: finish(sample(cond_tensor, name, seed=m))
+
+        def sf_member(m):
+            f = sample(cond_tensor, name, seed=m)
+            keep(name, m, f)
+            return finish(f)
+        return sf_member
 
     cdir = args.component_cond_dir
     for comp in COMPONENTS:      # fail before any sampling, not after four components
@@ -754,13 +769,151 @@ def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args
     if not torch.equal(ct_int, cond_tensor):
         raise SystemExit(f"{fint} differs from the scenario cond {exp['cond_file']}")
     forced = sum(means.values())
-    os.makedirs(args.output_dir, exist_ok=True)
-    np.savez(os.path.join(args.output_dir, f"components_{name}.npz"),
-             years=cyears, target_vars=np.array(rec["target_vars"]),
-             note="normalised-space contribution s*mean_K(f_c); TREFHT x21 = degC, "
-                  "PRECT is in standardised log1p units",
-             **{c: v * scale.reshape(shape_c) for c, v in means.items()})
-    return lambda m: finish(forced + sample(cond_tensor, "int", seed=m))
+    # The forced means go to the parts dir; components_<name>.npz is written once,
+    # complete with int, by write_component_decomposition on rank 0. (Every shard
+    # rank computes these means, with the same seeds, so any rank's copy will do.)
+    _atomic_savez(os.path.join(parts, f"{name}_forced.npz"), years=cyears,
+                  **{c: (v * scale.reshape(shape_c)).astype(np.float32)
+                     for c, v in means.items()})
+
+    def composite_member(m):
+        f_int = sample(cond_tensor, "int", seed=m)
+        keep("int", m, f_int)
+        return finish(forced + f_int)
+    return composite_member
+
+
+def _component_parts_dir(output_dir):
+    d = os.path.join(output_dir, "_shards", "components")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _atomic_savez(path, **arrays):
+    """np.savez via a temp name + rename, so a reader never sees half a file.
+    The temp name must end in .npz or np.savez appends one and the rename misses."""
+    tmp = path[:-4] + ".tmp.npz"
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def write_component_decomposition(name, cond_years, member_ids, out_dir,
+                                  cesm_years=None, cesm_anom=None):
+    """Decomposed output for ONE experiment of a component model.
+
+    Every experiment gets the same three files, so they can be compared directly:
+      components_<name>.npz            ensemble-mean field of each piece (ghg, aaer,
+                                       bmb, ee, int; normalised space, (T, var, H, W)),
+                                       the stochastic piece's per-member global means,
+                                       and the baseline C
+      components_<name>_globalmean.csv year x variable x component, normalised AND
+                                       physical (degC, mm/day)
+      components_<name>.png            the pieces against their sum and CESM2
+
+    A single-forcing experiment (ghg/aaer/bmb/ee) IS one piece, so the others are
+    absent there, not zero. For a composite experiment the four forced pieces are
+    means over --component-samples draws and int is the mean over members, the
+    only piece that carries weather.
+
+    PHYSICAL UNITS. A piece's physical value is gmean(DENORM(C + piece)) -
+    gmean(DENORM(C)): what that piece alone would do to the 1850-1900 baseline.
+    For TREFHT DENORM is affine, so this is exact and the pieces add up to the
+    total. For PRECT DENORM is expm1 of a log, so the pieces do NOT add up in
+    mm/day -- only in normalised units; the 'sum' row is computed from the summed
+    normalised field, not by adding the mm/day rows.
+    """
+    from data.component_targets import COMPONENTS, SF_COMPONENTS
+    rec = COMPONENTS_REC
+    tv = list(rec["target_vars"])
+    parts = _component_parts_dir(out_dir)
+    with xr.open_dataset(os.path.join(rec["dir"], "baseline.nc")) as b:
+        C = np.stack([b[v].values for v in tv]).astype(np.float32)          # (V, H, W)
+
+    pieces, stoch = {}, ("int" if name not in SF_COMPONENTS else name)
+    if name not in SF_COMPONENTS:
+        with np.load(os.path.join(parts, f"{name}_forced.npz")) as z:
+            for c in SF_COMPONENTS:
+                pieces[c] = z[c]
+    draws, got = [], []
+    for m in member_ids:
+        p = os.path.join(parts, f"{name}_{stoch}_m{m:03d}.npz")
+        if not os.path.exists(p):
+            print(f"  [COMPONENTS] WARNING: no {stoch} piece for member {m} ({p})")
+            continue
+        with np.load(p) as z:
+            draws.append(z["piece"])
+        got.append(m)
+    if not draws:
+        print(f"  [COMPONENTS] {name}: no {stoch} pieces on disk; decomposition skipped")
+        return
+    draws = np.stack(draws)                                    # (N, T, V, H, W)
+    pieces[stoch] = draws.mean(axis=0)
+    order = [c for c in COMPONENTS if c in pieces]
+    total = sum(pieces[c] for c in order)                     # (T, V, H, W)
+
+    def gm(x):                                                 # (..., H, W) -> (...)
+        return area_weighted_gmean(x, LAT)
+
+    def phys(piece, vi):                                       # (T, H, W) -> (T,)
+        f = DENORM_FN[tv[vi]]
+        return gm(f(C[vi][None] + piece)) - gm(f(C[vi][None]))
+
+    _atomic_savez(
+        os.path.join(out_dir, f"components_{name}.npz"),
+        years=cond_years, target_vars=np.array(tv), components=np.array(order),
+        member_ids=np.array(got), C=C,
+        note=("normalised-space pieces s*f, ensemble means; field = C + sum. "
+              "TREFHT degC = 21*x (+4.5 for absolute); PRECT is standardised "
+              "log1p, additive only in these units"),
+        **pieces, **{f"{stoch}_members_gmean": gm(draws)})     # (N, T, V)
+
+    rows = []
+    for vi, var in enumerate(tv):
+        unit = "degC" if var == "TREFHT" else "mm/day"
+        for c in order + ["sum"]:
+            fld = total if c == "sum" else pieces[c]
+            nv, pv = gm(fld[:, vi]), phys(fld[:, vi], vi)
+            sd = (gm(draws[:, :, vi]).std(axis=0, ddof=1) if c == stoch and len(got) > 1
+                  else np.full(len(cond_years), np.nan))
+            for t, y in enumerate(cond_years):
+                rows.append(f"{int(y)},{var},{c},{nv[t]:.6g},{pv[t]:.6g},{unit},"
+                            f"{'' if np.isnan(sd[t]) else f'{sd[t]:.6g}'}")
+    csv = os.path.join(out_dir, f"components_{name}_globalmean.csv")
+    with open(csv, "w") as fh:
+        fh.write("year,variable,component,value_norm,value_phys,unit_phys,"
+                 "member_sd_norm\n" + "\n".join(rows) + "\n")
+
+    colors = {"ghg": "#c0392b", "aaer": "#2471a3", "bmb": "#e08e0b", "ee": "#7d3c98",
+              "int": "#148f77"}
+    fig, axes = plt.subplots(1, len(tv), figsize=(6.2 * len(tv), 4.2), squeeze=False)
+    for vi, (var, ax) in enumerate(zip(tv, axes[0])):
+        for c in order:
+            ax.plot(cond_years, phys(pieces[c][:, vi], vi), color=colors[c], lw=1.4,
+                    label=c + (f" (mean of {len(got)} members)" if c == stoch else ""))
+        if len(got) > 1:
+            ms = np.stack([phys(d[:, vi], vi) for d in draws])
+            ax.fill_between(cond_years, ms.min(0), ms.max(0), color=colors[stoch],
+                            alpha=0.15, lw=0)
+        ax.plot(cond_years, phys(total[:, vi], vi), color="k", lw=2, label="sum (model)")
+        if var == "TREFHT" and cesm_anom is not None:
+            ax.plot(cesm_years, cesm_anom, color="0.5", lw=1.4, ls="--",
+                    label="CESM2 (vs held-out 1850-1900)")
+        ax.axhline(0, color="0.4", lw=0.6)
+        ax.set_title(f"{var}" + ("" if var == "TREFHT" else
+                     "  (pieces not additive in mm/day)"), fontsize=10)
+        ax.set_ylabel("degC" if var == "TREFHT" else "mm/day")
+        ax.set_xlabel("year"); ax.grid(alpha=0.25)
+    axes[0][0].legend(fontsize=7.5, loc="upper left")
+    fig.suptitle(f"{name}: decomposition into forcing components, "
+                 "global mean relative to the 1850-1900 baseline C", fontsize=11)
+    fig.tight_layout()
+    png = os.path.join(out_dir, f"components_{name}.png")
+    fig.savefig(png, dpi=130); plt.close(fig)
+
+    for p in glob.glob(os.path.join(parts, f"{name}_*.npz")):
+        os.remove(p)
+    print(f"  [COMPONENTS] {name}: decomposition ({', '.join(order)}; "
+          f"{len(got)} member(s)) -> {os.path.basename(csv)}, {os.path.basename(png)}")
 
 
 def load_cesm2_annual_single(data_dir: str, realization: str, time_dim: str,
@@ -2778,6 +2931,14 @@ def main():
             cesm_anom     = cesm_anom_ens.mean(axis=0)   # ensemble mean
             cesm_years_out = cesm_years_exp
 
+        # -- component model: decomposed output for this experiment ----------
+        # Here, not in the generator: only now has this rank every member (the
+        # member shards are reassembled above; other ranks have `continue`d).
+        if comp_gen is not None:
+            safe_plot(write_component_decomposition, name, cond_years,
+                      list(range(args.members)), args.output_dir,
+                      cesm_years=cesm_years_out, cesm_anom=cesm_anom)
+
         # -- precipitation channel: separate PRECT nc + maps + timeseries ----
         # Mirrors the TREFHT flow above in mm/day. Reference = CESM2 PRECT
         # training trees (PRECT_REFS); scenarios without one (ssp126/ssp245)
@@ -3063,6 +3224,13 @@ def main():
                 print(f"[CSV]  Precip decadal means → {dec_pr}")
                 save_decadal_csv(pr_results, dec_pr, unit_tag="mmday",
                                  include_mmm=False)
+
+            # Separate bias-over-time figures, built from the CSVs just written.
+            try:
+                from eval_bias_plot import plot_bias_dir
+                plot_bias_dir(args.output_dir)
+            except Exception as e:   # a plot must never fail the eval
+                print(f"[BIAS] bias plot failed: {e!r}")
 
             # TCRE + normalized-bias need hist + projections → full runs only.
             if not args.experiments:
