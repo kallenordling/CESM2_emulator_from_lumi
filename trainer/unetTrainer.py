@@ -235,6 +235,7 @@ class UNetTrainer:
         self.val_loader     = None        # set externally in main_aero.py
         self.val_every      = 10          # eval every N epochs
         self.best_val_mse = float("inf")
+        self.best_epoch = None
         # Periodic force-eval (bypasses the best-skill gate so evals keep firing
         # past the VAL/Skill plateau). 0 = off. Set via config force_eval_every.
         self.force_eval_every       = int(getattr(self, "force_eval_every", 0))
@@ -559,6 +560,7 @@ class UNetTrainer:
         improved = val_mse < self.best_val_mse
         if improved and self.accelerator.is_main_process:
             self.best_val_mse = val_mse
+            self.best_epoch = epoch
             if self.save_name is not None:
                 base = self.save_name.split(".pt")[0]
                 os.makedirs(self.save_dir, exist_ok=True)
@@ -857,6 +859,18 @@ class UNetTrainer:
             # exactly how the first normalize_last evals normalised SUL ~6x
             # off in silence.
             "COND_PROCESSED_NORM": _cd_processed_state(),
+            # The EMA wrapper's bookkeeping. "EMA" above is only the averaged
+            # weights; without the step counter a resume restarts ema_pytorch at
+            # step 0, so for the first update_after_step steps it COPIES the raw
+            # weights over the average and then re-warms the decay from 0 -- every
+            # chain link silently threw the average away (found 2026-12-04).
+            "EMA_STEP":       int(self.ema_model.step.item()),
+            "EMA_INITTED":    bool(self.ema_model.initted.item()),
+            # The best-checkpoint gate. Only best.pt carried it before, so every
+            # resume from a numbered checkpoint re-armed the gate from inf and the
+            # first validation overwrote best.pt even when it was worse.
+            "best_val_mse":   self.best_val_mse,
+            "best_epoch":     self.best_epoch,
             # train-components: how to turn component outputs back into the
             # field (baseline dir, per-var scale, label order). None elsewhere.
             "COMPONENTS": getattr(self, "_components_state", None),
@@ -976,6 +990,56 @@ class UNetTrainer:
 
         return load_path
 
+    def _restore_ema_bookkeeping(self, checkpoint: dict) -> None:
+        """Put the EMA wrapper's step counter back after loading its weights.
+
+        ema_pytorch copies the raw weights over the average while
+        step <= update_after_step and warms the decay up from 0 after that, so a
+        wrapper left at step 0 discards the restored average within ~100 steps.
+        A checkpoint from before EMA_STEP was saved gets the global step: the
+        wrapper's update() runs once per optimizer step, so that is the value it
+        would hold in a run that was never interrupted.
+        """
+        if "EMA_STEP" in checkpoint:
+            step, initted, src = (int(checkpoint["EMA_STEP"]),
+                                  bool(checkpoint.get("EMA_INITTED", True)), "checkpoint")
+        else:
+            step, initted, src = int(checkpoint.get("Global Step", 0)), True, \
+                "Global Step (pre-EMA_STEP checkpoint)"
+        self.ema_model.step.fill_(step)
+        self.ema_model.initted.fill_(initted)
+        print(f"[INFO] EMA step={step} initted={initted} from {src}; "
+              f"current decay {self.ema_model.get_current_decay():.5f}")
+
+    def _restore_best_gate(self, checkpoint: dict, path: str) -> None:
+        """Restore best_val_mse so a resume does not overwrite a better best.pt.
+
+        Numbered checkpoints carry it since 2026-12-04. An older numbered
+        checkpoint does not, so read it from the run's best.pt instead; without
+        that the gate re-arms from inf and the first validation after the
+        resume replaces best.pt whatever its score.
+        """
+        src = path
+        best = checkpoint.get("best_val_mse")
+        epoch = checkpoint.get("best_epoch")
+        if best is None and self.save_name is not None:
+            base = self.save_name.split(".pt")[0]
+            best_path = os.path.join(self.save_dir, f"{base}_best.pt")
+            if os.path.exists(best_path) and os.path.abspath(best_path) != os.path.abspath(path):
+                try:
+                    # Legacy (non-zip) format, so no mmap: a one-off full read.
+                    b = torch.load(best_path, map_location="cpu", weights_only=False)
+                    best, epoch, src = b.get("best_val_mse"), b.get("best_epoch"), best_path
+                    del b
+                except Exception as e:
+                    print(f"[WARN] Could not read best_val_mse from {best_path}: {e}")
+        if best is None:
+            print("[INFO] No best_val_mse found; best-checkpoint gate starts from inf")
+            return
+        self.best_val_mse, self.best_epoch = float(best), epoch
+        print(f"[INFO] Restored best_val_mse={self.best_val_mse:.5f} "
+              f"(epoch {epoch if epoch is not None else '?'}) from {src}")
+
     def load(self, path):
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
 
@@ -1006,6 +1070,7 @@ class UNetTrainer:
                     print(f"[INFO] EMA load_state_dict: missing={list(missing)} "
                           f"unexpected={list(unexpected)}")
                 print("[INFO] EMA state restored from checkpoint")
+                self._restore_ema_bookkeeping(checkpoint)
             except Exception as e:
                 print(f"[WARN] Could not load EMA: {e}")
 
@@ -1058,10 +1123,7 @@ class UNetTrainer:
         # pre-cleanup checkpoint carries only best_val_skill, which is not
         # comparable to an MSE, so it is ignored and the gate simply re-arms
         # from inf -- the next validation sets a fresh baseline.
-        if "best_val_mse" in checkpoint:
-            self.best_val_mse = checkpoint["best_val_mse"]
-            print(f"[INFO] Restored best_val_mse={self.best_val_mse:.5f} "
-                  f"(epoch {checkpoint.get('best_epoch', '?')})")
+        self._restore_best_gate(checkpoint, path)
 
         # Avoid ZeroDivisionError if dataloader not yet initialized
         steps_per_epoch_accum = self.num_steps_per_epoch * self.accelerator.gradient_accumulation_steps
