@@ -50,6 +50,7 @@ def main():
 
     with xr.open_dataset(os.path.join(cdir, "baseline.nc")) as b:
         C = b["TREFHT"].values.astype(np.float64)
+        Call = np.stack([b[v].values.astype(np.float64) for v in tvars])
         lat = b["lat"].values
     w = np.cos(np.deg2rad(lat))
     w = w / (w.sum() * C.shape[-1])
@@ -65,17 +66,21 @@ def main():
         out[comp] = s
         print(f"[SF] {comp} {y[0]}-{y[-1]}", flush=True)
 
-    acc = np.zeros((len(years),) + C.shape)
+    acc = np.zeros((len(years),) + Call.shape)
     cnt = np.zeros(len(years))
     for scen in ("hist", "ssp370"):
         e = exps[scen]
         for mem in e.realizations:
             yrs, x, _, _ = read_member(list(e.data_dir), mem, tvars, e.time_dim)
             k = np.searchsorted(years, yrs)
-            acc[k] += x[iT]
+            acc[k] += np.moveaxis(x, 0, 1)          # [vars, T, H, W] -> [T, vars, H, W]
             cnt[k] += 1
             print(f"[ALL] {scen} {mem}: {yrs[0]}-{yrs[-1]}  ({time.time() - t0:.0f}s)", flush=True)
-    allmap = acc / cnt[:, None, None]
+    allmap_all = acc / cnt[:, None, None, None]
+    allmap = allmap_all[:, iT]
+    # every target var, normalised space minus C (PRECT: standardised log1p units)
+    for i, v in enumerate(tvars):
+        out[f"all_map_norm_{v}"] = (allmap_all[:, i] - Call[i]).astype(np.float32)
     out["all"] = gm(allmap - C) * DEGC
     out["n_all"] = cnt
     out["all_map_degC"] = ((allmap - C) * DEGC).astype(np.float32)
