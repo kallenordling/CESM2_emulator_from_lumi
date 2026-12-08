@@ -106,6 +106,14 @@ def _cd_processed_state():
         return None
 
 
+
+def _conv_channels(mod, attr):
+    """in/out channel count of a (possibly wrapped) conv layer."""
+    for m in [mod, *mod.modules()]:
+        if hasattr(m, attr):
+            return int(getattr(m, attr))
+    raise AttributeError(f"{type(mod).__name__} has no {attr}")
+
 class UNetTrainer:
     """Trainer class for 2D diffusion models."""
 
@@ -275,6 +283,10 @@ class UNetTrainer:
                             "component_classes", 0) or 0)
         self._components_state = None
         self._component_lut = {}
+        kinds = [getattr(d, "target_kind", None) for d in dsets]
+        if any(k is not None for k in kinds):
+            self._init_channel_components(dsets, kinds, ids, n_cls)
+            return
         if all(i is None for i in ids):
             if n_cls:
                 raise ValueError("model.component_classes > 0 but no training "
@@ -302,9 +314,42 @@ class UNetTrainer:
                 f"{n}->{COMPONENTS[i]}" for n, i in zip(names, ids))
                 + f"  scale={self._components_state['scale']}  dir={comp0['path']}")
 
+    def _init_channel_components(self, dsets, kinds, ids, n_cls) -> None:
+        """train-components10: every scenario is a run kind (all/ghg/aaer/bmb/ee)
+        and the model outputs n_vars*5 channels; no component label."""
+        from data.component_targets import ckpt_record_channels, n_channels
+        names = getattr(self.train_set, "scenario_names", [])
+        if any(k is None for k in kinds):
+            raise ValueError("10-channel run: every scenario needs `target_kind`; missing "
+                             f"for {[n for n, k in zip(names, kinds) if k is None]}")
+        if n_cls or any(i is not None for i in ids):
+            raise ValueError("10-channel run takes no component label: set "
+                             "model.component_classes=0 and drop `component`")
+        model = self.accelerator.unwrap_model(self.model)
+        want = n_channels(len(dsets[0].vars))
+        have = (_conv_channels(model.input_conv, "in_channels"),
+                _conv_channels(model.out_conv[-1], "out_channels"))
+        if have != (want, want):
+            raise ValueError(f"10-channel run needs model.in_channels=out_channels={want}, "
+                             f"got {have}")
+        drops = {k: float(getattr(self, k, 0) or 0) for k in
+                 ("cfg_drop_prob", "cfg_co2_drop_prob", "cfg_sul_drop_prob", "cfg_bc_drop_prob")}
+        if any(v > 0 for v in drops.values()):
+            raise ValueError(f"10-channel run needs all CFG drop probs 0, got {drops}")
+        tvw = self._target_var_weights
+        if tvw is not None and len(tvw) == len(dsets[0].vars):
+            # one weight per VAR in the config -> repeat it over that var's 5 channels
+            self._target_var_weights = [w for w in tvw for _ in range(want // len(tvw))]
+        self._components_state = ckpt_record_channels(dsets[0]._component, dsets[0].vars)
+        if self.accelerator.is_main_process:
+            print("[COMPONENTS10] " + ", ".join(f"{n}->{k}" for n, k in zip(names, kinds))
+                  + f"  channels={want} {self._components_state['components']} x "
+                  + f"{list(dsets[0].vars)}  weights={self._target_var_weights}  "
+                  + f"scale={self._components_state['scale']}")
+
     def _component_ids(self, multi_ds, scenario_ids):
         """[B] component labels for a batch, or None on a non-component run."""
-        if self._components_state is None:
+        if self._components_state is None or self._components_state.get("layout") == "channels":
             return None
         if scenario_ids is None:
             raise ValueError("component run: batch carries no scenario_ids")

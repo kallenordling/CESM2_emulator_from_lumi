@@ -341,6 +341,11 @@ class ClimateDataset(Dataset):
         # this member's own weather from a donor year (see _append_synthetic).
         # The cond_file must cover those years.
         synthetic_to: Optional[int] = None,
+        # train-components10: all | ghg | aaer | bmb | ee -- which run this is.
+        # The target becomes the 10-channel (var x component) tensor of
+        # data/component_targets.to_channel_target. Needs component_dir; not
+        # combinable with `component` (the label model).
+        target_kind: Optional[str] = None,
     ):
         self.seq_len = seq_len
         from data import component_targets as _ct
@@ -351,11 +356,18 @@ class ClimateDataset(Dataset):
         if self.synthetic_to is not None and self.component not in _ct.SF_COMPONENTS:
             raise ValueError(f"synthetic_to needs an SF component ({_ct.SF_COMPONENTS}), "
                              f"got component={self.component!r}")
+        self.target_kind = None if target_kind in (None, "", "null") else str(target_kind)
+        if self.target_kind is not None:
+            if self.component is not None or self.synthetic_to is not None:
+                raise ValueError("target_kind (10-channel model) excludes component/synthetic_to")
+            if self.target_kind not in _ct.TARGET_KINDS:
+                raise ValueError(f"target_kind {self.target_kind!r} not in {_ct.TARGET_KINDS}")
         self._component = None
-        if self.component is not None:
+        if self.component is not None or self.target_kind is not None:
             cdir = _ct.resolve_dir(component_dir)
             if cdir is None:
-                raise ValueError(f"component={self.component!r} needs component_dir")
+                raise ValueError(f"component={self.component!r} / target_kind="
+                                 f"{self.target_kind!r} needs component_dir")
             tv = OmegaConf.to_object(target_vars) if not isinstance(target_vars, list) else target_vars
             self._component = _ct.load_component_dir(cdir, tv)
         self.realizations = realizations
@@ -534,7 +546,12 @@ class ClimateDataset(Dataset):
 
             # ── train-components: absolute field -> this scenario's component ─
             # After the climatology above (which nothing reads in mse_only).
-            if self._component is not None:
+            if self.target_kind is not None:
+                from data.component_targets import to_channel_target
+                self.tensor_data = to_channel_target(
+                    self.tensor_data, self._time_values, self.target_kind,
+                    self._component).contiguous()
+            elif self._component is not None:
                 from data.component_targets import to_component_target
                 self.tensor_data = to_component_target(
                     self.tensor_data, self._time_values, self.component,

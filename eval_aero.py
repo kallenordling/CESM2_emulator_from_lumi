@@ -405,8 +405,16 @@ def load_model(ckpt_path: str, config_path: str, device: torch.device):
     # whatever the model config's component_classes says.
     global COMPONENTS_REC
     COMPONENTS_REC = ckpt.get("COMPONENTS")
-    n_cls = len(COMPONENTS_REC["components"]) if COMPONENTS_REC else 0
-    model: UNetModel3D = instantiate(cfg.model, component_classes=n_cls)
+    if COMPONENTS_REC and COMPONENTS_REC.get("layout") == "channels":
+        # train-components10: no label; n_vars*5 channels in and out, whatever
+        # the model config (the run overrode them on the command line)
+        model: UNetModel3D = instantiate(
+            cfg.model, component_classes=0,
+            in_channels=int(COMPONENTS_REC["in_channels"]),
+            out_channels=int(COMPONENTS_REC["out_channels"]))
+    else:
+        n_cls = len(COMPONENTS_REC["components"]) if COMPONENTS_REC else 0
+        model: UNetModel3D = instantiate(cfg.model, component_classes=n_cls)
     if COMPONENTS_REC:
         print(f"[COMPONENTS] component model: {COMPONENTS_REC['components']}  "
               f"scale={COMPONENTS_REC['scale']}  dir={COMPONENTS_REC['dir']}")
@@ -735,6 +743,23 @@ def _component_generator(exp, cond_tensor, model, scheduler, device, dtype, args
         _atomic_savez(os.path.join(parts, f"{name}_{comp}_m{m:03d}.npz"),
                       piece=(piece * scale.reshape(shape_c)).astype(np.float32))
 
+    if rec.get("layout") == "channels":
+        from data.component_targets import split_channels
+        nv = len(rec["target_vars"])
+        print(f"  [COMPONENTS10] {name}: one pass of {rec['in_channels']} channels "
+              f"per member under the scenario cond")
+
+        def channel_member(m):
+            g = generate_timeseries(
+                model, scheduler, cond_tensor, device, dtype, args.sample_steps,
+                args.batch_size, seed=m, autocast_dtype=autocast_dt,
+                out_channels=int(rec["out_channels"]), target_channel=None)
+            pieces = split_channels(g, nv, channel_axis=1)          # each (T, V, H, W)
+            for c, f in pieces.items():
+                keep(c, m, f)
+            return finish(sum(pieces.values()))
+        return channel_member
+
     if name in SF_COMPONENTS:
         print(f"  [COMPONENTS] {name}: single component under its own cond")
 
@@ -829,26 +854,35 @@ def write_component_decomposition(name, cond_years, member_ids, out_dir,
     with xr.open_dataset(os.path.join(rec["dir"], "baseline.nc")) as b:
         C = np.stack([b[v].values for v in tv]).astype(np.float32)          # (V, H, W)
 
-    pieces, stoch = {}, ("int" if name not in SF_COMPONENTS else name)
-    if name not in SF_COMPONENTS:
-        with np.load(os.path.join(parts, f"{name}_forced.npz")) as z:
-            for c in SF_COMPONENTS:
-                pieces[c] = z[c]
-    draws, got = [], []
-    for m in member_ids:
-        p = os.path.join(parts, f"{name}_{stoch}_m{m:03d}.npz")
-        if not os.path.exists(p):
-            print(f"  [COMPONENTS] WARNING: no {stoch} piece for member {m} ({p})")
-            continue
-        with np.load(p) as z:
-            draws.append(z["piece"])
-        got.append(m)
-    if not draws:
-        print(f"  [COMPONENTS] {name}: no {stoch} pieces on disk; decomposition skipped")
+    channels = rec.get("layout") == "channels"
+    pieces = {}
+    if channels:
+        # 10-channel model: every piece comes from every member's single pass
+        stochs = list(rec["components"])
+    else:
+        stochs = ["int" if name not in SF_COMPONENTS else name]
+        if name not in SF_COMPONENTS:
+            with np.load(os.path.join(parts, f"{name}_forced.npz")) as z:
+                for c in SF_COMPONENTS:
+                    pieces[c] = z[c]
+    got = [m for m in member_ids
+           if all(os.path.exists(os.path.join(parts, f"{name}_{c}_m{m:03d}.npz"))
+                  for c in stochs)]
+    for m in sorted(set(member_ids) - set(got)):
+        print(f"  [COMPONENTS] WARNING: member {m} lacks a {'/'.join(stochs)} piece")
+    if not got:
+        print(f"  [COMPONENTS] {name}: no {'/'.join(stochs)} pieces on disk; "
+              "decomposition skipped")
         return
-    draws = np.stack(draws)                                    # (N, T, V, H, W)
-    pieces[stoch] = draws.mean(axis=0)
-    order = [c for c in COMPONENTS if c in pieces]
+    draws = {}
+    for c in stochs:
+        arr = []
+        for m in got:
+            with np.load(os.path.join(parts, f"{name}_{c}_m{m:03d}.npz")) as z:
+                arr.append(z["piece"])
+        draws[c] = np.stack(arr)                               # (N, T, V, H, W)
+        pieces[c] = draws[c].mean(axis=0)
+    order = [c for c in (rec["components"] if channels else COMPONENTS) if c in pieces]
     total = sum(pieces[c] for c in order)                     # (T, V, H, W)
 
     def gm(x):                                                 # (..., H, W) -> (...)
@@ -865,7 +899,7 @@ def write_component_decomposition(name, cond_years, member_ids, out_dir,
         note=("normalised-space pieces s*f, ensemble means; field = C + sum. "
               "TREFHT degC = 21*x (+4.5 for absolute); PRECT is standardised "
               "log1p, additive only in these units"),
-        **pieces, **{f"{stoch}_members_gmean": gm(draws)})     # (N, T, V)
+        **pieces, **{f"{c}_members_gmean": gm(d) for c, d in draws.items()})   # (N, T, V)
 
     rows = []
     for vi, var in enumerate(tv):
@@ -873,7 +907,7 @@ def write_component_decomposition(name, cond_years, member_ids, out_dir,
         for c in order + ["sum"]:
             fld = total if c == "sum" else pieces[c]
             nv, pv = gm(fld[:, vi]), phys(fld[:, vi], vi)
-            sd = (gm(draws[:, :, vi]).std(axis=0, ddof=1) if c == stoch and len(got) > 1
+            sd = (gm(draws[c][:, :, vi]).std(axis=0, ddof=1) if c in draws and len(got) > 1
                   else np.full(len(cond_years), np.nan))
             for t, y in enumerate(cond_years):
                 rows.append(f"{int(y)},{var},{c},{nv[t]:.6g},{pv[t]:.6g},{unit},"
@@ -884,16 +918,17 @@ def write_component_decomposition(name, cond_years, member_ids, out_dir,
                  "member_sd_norm\n" + "\n".join(rows) + "\n")
 
     colors = {"ghg": "#c0392b", "aaer": "#2471a3", "bmb": "#e08e0b", "ee": "#7d3c98",
-              "int": "#148f77"}
+              "int": "#148f77", "others": "#7d3c98", "residual": "#148f77"}
     fig, axes = plt.subplots(1, len(tv), figsize=(6.2 * len(tv), 4.2), squeeze=False)
     for vi, (var, ax) in enumerate(zip(tv, axes[0])):
         for c in order:
             ax.plot(cond_years, phys(pieces[c][:, vi], vi), color=colors[c], lw=1.4,
-                    label=c + (f" (mean of {len(got)} members)" if c == stoch else ""))
+                    label=c + (f" (mean of {len(got)} members)" if c in draws else ""))
         if len(got) > 1:
-            ms = np.stack([phys(d[:, vi], vi) for d in draws])
-            ax.fill_between(cond_years, ms.min(0), ms.max(0), color=colors[stoch],
-                            alpha=0.15, lw=0)
+            for c, d in draws.items():
+                ms = np.stack([phys(x[:, vi], vi) for x in d])
+                ax.fill_between(cond_years, ms.min(0), ms.max(0), color=colors[c],
+                                alpha=0.15, lw=0)
         ax.plot(cond_years, phys(total[:, vi], vi), color="k", lw=2, label="sum (model)")
         if var == "TREFHT" and cesm_anom is not None:
             ax.plot(cesm_years, cesm_anom, color="0.5", lw=1.4, ls="--",
@@ -2538,6 +2573,10 @@ def main():
     # The diffusion process denoises ALL target channels jointly; --target-var
     # picks which one we evaluate + the matching per-channel denormalisation.
     OUT_CHANNELS = int(cfg.model.get("out_channels", 1))
+    if COMPONENTS_REC and COMPONENTS_REC.get("layout") == "channels":
+        # 10-channel model: the generator sums the components back to n_vars
+        # channels, so TARGET_CHANNEL / PRECT checks below see the field's vars
+        OUT_CHANNELS = len(COMPONENTS_REC["target_vars"])
     _tv = data_cfg.get("target_vars", None)
     target_vars = OmegaConf.to_container(_tv, resolve=True) if _tv is not None else [TARGET_VAR]
     TARGET_VAR = args.target_var
@@ -2731,7 +2770,8 @@ def main():
         comp_gen = None
         if COMPONENTS_REC:
             from data.component_targets import SF_COMPONENTS as _SF
-            if name not in _SF and not args.component_full:
+            if (COMPONENTS_REC.get("layout") != "channels"
+                    and name not in _SF and not args.component_full):
                 print(f"  SKIP (composite experiment of a component model: "
                       f"{4 * args.component_samples + args.members} sampling passes; "
                       f"run with COMPONENT_FULL_EVAL=1 / --component-full)")

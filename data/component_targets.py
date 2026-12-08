@@ -144,3 +144,79 @@ def resolve_dir(path: Optional[str]) -> Optional[str]:
     if path in (None, "", "null"):
         return None
     return os.path.expandvars(os.path.expanduser(str(path)))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 10-channel layout (branch train-components10)
+# ═════════════════════════════════════════════════════════════════════════════
+# ONE forward pass outputs every component of every target var, no label:
+#
+#     channel = var_index * 5 + component_index      (var-major)
+#     TREFHT: ghg aaer bmb others residual | PRECT: ghg aaer bmb others residual
+#
+# Every training sample supervises all channels, from its own run:
+#
+#     run          ghg        aaer        bmb        others      residual
+#     ALL (hist,   M_ghg-C    M_aaer-C    M_bmb-C    M_ee-C      x-C-sum(M_k-C)
+#      ssp370)                                                   (interaction+weather)
+#     SF run k     M_k-C in k's own channel, 0 in the other three  x-M_k (weather)
+#
+# all divided by s. The channels sum to (x-C)/s for every run, so the field is
+# C + s * sum(channels) in one pass. "others" is CESM2's EE ("everything else":
+# land use, ozone, solar, volcanic) under its paper name. residual is trained on
+# the SF runs too, where it carries no interaction: that is what tells the
+# model the interaction vanishes without aerosols, which the label model (int
+# trained on ALL runs only) never saw.
+CHANNEL_COMPONENTS = ("ghg", "aaer", "bmb", "others", "residual")
+_CHANNEL_SOURCE = {"ghg": "ghg", "aaer": "aaer", "bmb": "bmb", "others": "ee"}
+TARGET_KINDS = ("all",) + SF_COMPONENTS      # what a training run is
+
+
+def n_channels(n_vars: int) -> int:
+    return n_vars * len(CHANNEL_COMPONENTS)
+
+
+def to_channel_target(x: torch.Tensor, years: np.ndarray, kind: str,
+                      comp: dict) -> torch.Tensor:
+    """x: [n_vars, T, H, W] normalised field -> [n_vars*5, T, H, W] (var-major)."""
+    if kind not in TARGET_KINDS:
+        raise ValueError(f"unknown target_kind {kind!r}; expected one of {TARGET_KINDS}")
+    C = comp["C"][:, None]                                   # [V, 1, H, W]
+
+    def forced(src):
+        yrs, arr = comp["means"][src]
+        return arr[:, _rows(yrs, years, f"{kind} target, mean_{src}")] - C
+
+    y = x - C
+    pieces = []
+    if kind == "all":
+        residual = y
+        for c in CHANNEL_COMPONENTS[:-1]:
+            f = forced(_CHANNEL_SOURCE[c])
+            pieces.append(f)
+            residual = residual - f
+    else:
+        f = forced(kind)
+        residual = y - f
+        pieces = [f if _CHANNEL_SOURCE[c] == kind else torch.zeros_like(f)
+                  for c in CHANNEL_COMPONENTS[:-1]]
+    pieces.append(residual)
+    out = torch.stack(pieces, dim=1) / comp["scale"].view(-1, 1, 1, 1, 1)   # [V, 5, T, H, W]
+    return out.reshape(-1, *out.shape[2:])
+
+
+def split_channels(gen: np.ndarray, n_vars: int, channel_axis: int = 1) -> dict:
+    """Model output with n_vars*5 channels -> {component: array with n_vars there}."""
+    g = np.moveaxis(gen, channel_axis, 0)
+    g = g.reshape(n_vars, len(CHANNEL_COMPONENTS), *g.shape[1:])
+    return {c: np.moveaxis(g[:, i], 0, channel_axis)
+            for i, c in enumerate(CHANNEL_COMPONENTS)}
+
+
+def ckpt_record_channels(comp: dict, target_vars: list[str]) -> dict:
+    """Checkpoint record of a 10-channel model; eval builds the model from it."""
+    n = n_channels(len(target_vars))
+    return dict(layout="channels", components=list(CHANNEL_COMPONENTS),
+                target_vars=list(target_vars), dir=comp["path"],
+                scale=[float(s) for s in comp["scale"]],
+                in_channels=n, out_channels=n)

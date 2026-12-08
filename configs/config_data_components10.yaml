@@ -1,0 +1,242 @@
+# ============================================================
+#  10-CHANNEL FORCING COMPONENTS (branch train-components10, 2026-12-08)
+#  Parent: config_data_components.yaml (same members, scenarios, weights,
+#  component_dir, ssp370 capped at 2050). The model outputs n_vars*5 = 10
+#  channels in ONE pass, no component label (data/component_targets.py,
+#  to_channel_target), var-major:
+#      TREFHT: ghg aaer bmb others residual | PRECT: ghg aaer bmb others residual
+#  `target_kind` says which run a scenario is, and so which channels it fills:
+#      all (hist, ssp370<=2050): every forced channel = SF ensemble mean_k - C,
+#                                residual = member - C - sum_k (mean_k - C)
+#      ghg|aaer|bmb|ee (SF run): its own channel = mean_k - C, the other three 0,
+#                                residual = member - mean_k (weather only)
+#  ("others" is CESM2's EE run.) All divided by the per-variable scale.
+#  residual = interaction + weather. Trained on the SF runs too, where it has
+#  no interaction: the constraint the label model's int never had.
+#
+#  * Trained to 2050 only: every target is real CESM2 (the SF runs end 2050).
+#  * Cond anchors still span 2100: min/max is fitted on the WHOLE hist+ssp370
+#    cond files (ANCHOR_SCENARIOS=hist_ssp370), year_cap only trims targets.
+#    run_components10.sh checks the ssp370 file reaches 2100.
+#  * xaer: eval only.
+#  * Requires FRESH, model.in_channels=out_channels=10, component_classes=0,
+#    CFG drop probs 0 (the trainer refuses anything else).
+# ============================================================
+_target_: multi_experiment_dataset.build_multi_experiment_loader
+seq_len: 1
+target_vars:
+- TREFHT
+- PRECT
+cond_vars:
+- CO2
+- SUL
+- BC
+- VOLC
+cond_smooth_sigma:
+- 4
+- 4
+- 4
+- 0
+cond_smooth_method: gaussian
+batch_size: 8
+mix_scenarios: true
+steps_per_realization: 1000
+scenario_weights:
+- 2
+- 1
+- 2
+- 1
+- 1
+- 1
+year_bias: 1.0
+year_bias_floor: 0.1
+bsp_depth: 0
+component_dir: /scratch/project_462001328/emulator_data/component_targets
+experiment_configs:
+- scenario_name: hist
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/hist
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/hist
+  cond_file: /scratch/project_462001328/emulator_data/emissions_hist_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - LE2-1001.001
+  - LE2-1011.001
+  - LE2-1021.002
+  - LE2-1031.002
+  - LE2-1041.003
+  - LE2-1051.003
+  - LE2-1061.004
+  - LE2-1071.004
+  - LE2-1081.005
+  - LE2-1091.005
+  - LE2-1101.006
+  - LE2-1111.006
+  - LE2-1121.007
+  - LE2-1131.007
+  - LE2-1141.008
+  - LE2-1151.008
+  - LE2-1161.009
+  - LE2-1171.009
+  - LE2-1181.010
+  - LE2-1191.010
+  target_kind: all
+- scenario_name: ssp370
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/ssp370
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/ssp370
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ssp370_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - LE2-1001.001
+  - LE2-1011.001
+  - LE2-1021.002
+  - LE2-1031.002
+  - LE2-1041.003
+  - LE2-1051.003
+  - LE2-1061.004
+  - LE2-1071.004
+  - LE2-1081.005
+  - LE2-1091.005
+  - LE2-1101.006
+  - LE2-1111.006
+  - LE2-1121.007
+  - LE2-1131.007
+  - LE2-1141.008
+  - LE2-1151.008
+  - LE2-1161.009
+  - LE2-1171.009
+  - LE2-1181.010
+  - LE2-1191.010
+  target_kind: all
+  year_cap: 2050
+- scenario_name: aaer
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/AAER
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/AAER
+  cond_file: /scratch/project_462001328/emulator_data/emissions_aaer_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '001'
+  - '002'
+  - '003'
+  - '004'
+  - '005'
+  - '006'
+  - '007'
+  - '008'
+  - '009'
+  target_kind: aaer
+- scenario_name: ghg
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/GHG
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/GHG
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ghg_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '001'
+  - '002'
+  - '003'
+  - '004'
+  - '005'
+  - '006'
+  - '007'
+  - '008'
+  - '009'
+  target_kind: ghg
+- scenario_name: bmb
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/BMB
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/BMB
+  cond_file: /scratch/project_462001328/emulator_data/emissions_bmb_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '001'
+  - '002'
+  - '003'
+  - '004'
+  - '005'
+  - '006'
+  - '007'
+  - '008'
+  - '009'
+  - '010'
+  - '011'
+  - '012'
+  target_kind: bmb
+- scenario_name: ee
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/EE
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/EE
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ee_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '101'
+  - '102'
+  - '103'
+  - '104'
+  - '105'
+  - '106'
+  - '107'
+  - '108'
+  - '109'
+  - '110'
+  - '111'
+  - '112'
+  target_kind: ee
+val_experiment_configs:
+- scenario_name: hist
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/hist
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/hist
+  cond_file: /scratch/project_462001328/emulator_data/emissions_hist_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - LE2-1231.001
+  target_kind: all
+- scenario_name: ssp370
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/ssp370
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/ssp370
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ssp370_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - LE2-1231.001
+  target_kind: all
+  year_cap: 2050
+- scenario_name: aaer
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/AAER
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/AAER
+  cond_file: /scratch/project_462001328/emulator_data/emissions_aaer_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '010'
+  target_kind: aaer
+- scenario_name: ghg
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/GHG
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/GHG
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ghg_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '010'
+  target_kind: ghg
+- scenario_name: bmb
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/BMB
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/BMB
+  cond_file: /scratch/project_462001328/emulator_data/emissions_bmb_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '013'
+  target_kind: bmb
+- scenario_name: ee
+  time_dim: time
+  data_dir:
+  - /scratch/project_462001328/emulator_data/training_data/TREFHT/EE
+  - /scratch/project_462001328/emulator_data/training_data/PRECT/EE
+  cond_file: /scratch/project_462001328/emulator_data/emissions_ee_only_timefixed_bc_co2fix_bbv.nc
+  realizations:
+  - '113'
+  target_kind: ee
