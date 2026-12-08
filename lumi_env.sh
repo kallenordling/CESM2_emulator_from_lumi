@@ -36,6 +36,15 @@ export LUMI_DATA="${LUMI_SCRATCH}/emulator_data"
 # in one place across runs regardless of which allocation the job billed to.
 # Set LUMI_EVAL_PROJECT to LUMI_PROJECT to put them back on the same scratch.
 LUMI_EVAL_PROJECT="${LUMI_EVAL_PROJECT:-462001112}"
+# 462001765 keeps EVERYTHING on its own scratch (eval output, triggers, hydra,
+# runs). Forced, not defaulted: a submit shell that had already sourced this
+# file carries LUMI_EVAL_PROJECT=462001112 and the paths derived from it, and
+# --export=ALL hands them to every chain link and watcher. That is how the
+# components2100 evals ended up on 462001112 (2026-12-01).
+if [ "${LUMI_PROJECT}" = "462001765" ] && [ "${LUMI_EVAL_PROJECT}" != "462001765" ]; then
+    LUMI_EVAL_PROJECT=462001765
+    unset LUMI_EVAL_OUT LUMI_RUNS_DIR LUMI_TRIGGER_DIR
+fi
 export LUMI_EVAL_PROJECT
 export LUMI_EVAL_OUT="${LUMI_EVAL_OUT:-/scratch/project_${LUMI_EVAL_PROJECT}/eval_output}"
 

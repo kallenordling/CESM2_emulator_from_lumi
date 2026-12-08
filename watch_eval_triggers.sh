@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # Single source of truth for the LUMI project id and its paths.
-source "$(dirname "${BASH_SOURCE[0]}")/lumi_env.sh"
+# Under sbatch BASH_SOURCE is /var/spool/slurmd/job<N>/, which has no lumi_env.sh,
+# so the source used to fail and the watcher ran on whatever env it inherited.
+source "${SLURM_SUBMIT_DIR:-$(dirname "${BASH_SOURCE[0]}")}/lumi_env.sh"
 # watch_eval_triggers.sh
 #
 # Polls eval_triggers/ for JSON files written by the trainer (inside container)
